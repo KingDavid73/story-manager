@@ -6,6 +6,7 @@ import {
   Brain,
   ClipboardList,
   Download,
+  FileUp,
   GitBranch,
   Library,
   ListPlus,
@@ -17,10 +18,15 @@ import {
   Search,
   Sparkles,
   Users,
+  X,
 } from 'lucide-react'
 import type { ReactNode } from 'react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { manuscriptBlocks, replaceManuscriptBlock } from './manuscript'
+import type { ManuscriptBlock } from './manuscript'
 import './App.css'
+import { maxManuscriptBytes, splitManuscript } from './splitManuscript'
+import { readManuscript } from './readManuscript'
 import type {
   AuthorNote,
   Chapter,
@@ -39,9 +45,15 @@ import {
   emptyState,
 } from './storyEngine'
 
-const storageKey = 'story-manager-project-v1'
+const storageKey = 'story-manager-workshop-v2'
 const externalProjectPath = '/story-data/project.json'
-const reworkProjectPath = '/story-data/rework.json'
+const editions = {
+  current: 'Current rewrite',
+  rework: 'Earlier rewrite',
+}
+type Edition = keyof typeof editions
+const editionKey = 'story-manager-reader-edition'
+const chapterKey = (edition: Edition) => `${editionKey}:${edition}:chapter`
 const noChapterId = 'none'
 const worldBibleId = 'world-bible'
 
@@ -62,8 +74,16 @@ function App() {
   const [appMode, setAppMode] = useState<AppMode>('workshop')
   const [selectedChapterId, setSelectedChapterId] = useState(project.chapters[0]?.id ?? noChapterId)
   const [reworkProject, setReworkProject] = useState<ReworkProject>({ title: 'Reworked manuscript', chapters: [] })
+  const [edition, setEdition] = useState<Edition>(() => localStorage.getItem(editionKey) === 'rework' ? 'rework' : 'current')
+  const [reloadIndex, setReloadIndex] = useState(0)
   const [selectedReworkChapterId, setSelectedReworkChapterId] = useState('')
   const [reworkText, setReworkText] = useState('')
+  const [reworkRevision, setReworkRevision] = useState('')
+  const [reworkLoadedPath, setReworkLoadedPath] = useState('')
+  const [passageEdit, setPassageEdit] = useState<{ block: ManuscriptBlock; draft: string } | null>(null)
+  const [passageSaving, setPassageSaving] = useState(false)
+  const [passageStatus, setPassageStatus] = useState('')
+  const [passageError, setPassageError] = useState(false)
   const [reworkStatus, setReworkStatus] = useState('Loading revised manuscript')
   const [activePanel, setActivePanel] = useState<StatePanel>('plot')
   const [changeTitle, setChangeTitle] = useState('')
@@ -93,25 +113,28 @@ function App() {
     [reworkProject.chapters, query],
   )
 
-  const loadReworkData = useCallback(async () => {
-    try {
-      const response = await fetch(`${reworkProjectPath}?t=${Date.now()}`)
-      if (!response.ok) throw new Error('Missing rework index')
+  function loadReworkData(nextEdition: Edition) {
+    if (!leavePassageEdit()) return
+    if (nextEdition !== edition) setQuery('')
+    localStorage.setItem(editionKey, nextEdition)
+    setEdition(nextEdition)
+    setReloadIndex((current) => current + 1)
+    setReworkProject({ title: 'Reworked manuscript', chapters: [] })
+    setReworkLoadedPath('')
+    setPassageStatus('')
+    setPassageError(false)
+    setReworkStatus('Loading revised manuscript')
+  }
 
-      const loaded = await response.json() as ReworkProject
-      setReworkProject(loaded)
-      setSelectedReworkChapterId((current) => (
-        loaded.chapters.some((chapter) => chapter.id === current)
-          ? current
-          : loaded.chapters[0]?.id ?? ''
-      ))
-      setReworkStatus(`Loaded ${loaded.chapters.length} revised chapter(s)`)
-    } catch {
-      setReworkProject({ title: 'Reworked manuscript', chapters: [] })
-      setSelectedReworkChapterId('')
-      setReworkStatus('No revised chapters found')
+  useEffect(() => {
+    if (!passageEdit) return
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ''
     }
-  }, [])
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [passageEdit])
 
   const loadProjectData = useCallback(async (showMissing = true) => {
     try {
@@ -155,15 +178,20 @@ function App() {
   useEffect(() => {
     let ignore = false
 
-    void fetch(`${reworkProjectPath}?t=${Date.now()}`)
-      .then((response) => response.ok ? response.json() : null)
+    void fetch(`/story-data/${edition}.json?t=${Date.now()}`)
+      .then((response) => {
+        if (!response.ok) throw new Error('Missing manuscript index')
+        return response.json()
+      })
       .then((loadedProject) => {
-        if (ignore || !loadedProject) return
+        if (ignore) return
 
         const loaded = loadedProject as ReworkProject
+        const lastChapter = localStorage.getItem(chapterKey(edition))
+        const chapter = loaded.chapters.find((item) => item.id === lastChapter) ?? loaded.chapters[0]
         setReworkProject(loaded)
-        setSelectedReworkChapterId(loaded.chapters[0]?.id ?? '')
-        setReworkStatus(`Loaded ${loaded.chapters.length} revised chapter(s)`)
+        setSelectedReworkChapterId(chapter?.id ?? '')
+        setReworkStatus(`${loaded.chapters.length} chapters`)
       })
       .catch(() => {
         if (!ignore) setReworkStatus('No revised chapters found')
@@ -172,7 +200,7 @@ function App() {
     return () => {
       ignore = true
     }
-  }, [])
+  }, [edition, reloadIndex])
 
   useEffect(() => {
     if (!selectedReworkChapter) {
@@ -182,12 +210,26 @@ function App() {
 
     let ignore = false
     void fetch(`/api/chapter-source?path=${encodeURIComponent(selectedReworkChapter.sourcePath)}&t=${Date.now()}`)
-      .then((response) => response.ok ? response.text() : '')
-      .then((content) => {
-        if (!ignore) setReworkText(content)
+      .then(async (response) => {
+        if (!response.ok) throw new Error('Could not load chapter')
+        return { content: await response.text(), revision: response.headers.get('ETag') ?? '' }
+      })
+      .then(({ content, revision }) => {
+        if (!ignore) {
+          setReworkText(content)
+          setReworkRevision(revision)
+          setReworkLoadedPath(selectedReworkChapter.sourcePath)
+          setPassageStatus('')
+          setPassageError(false)
+        }
       })
       .catch(() => {
-        if (!ignore) setReworkText('')
+        if (!ignore) {
+          setReworkText('')
+          setReworkLoadedPath('')
+          setPassageStatus('Could not load chapter source. Try reloading the manuscript.')
+          setPassageError(true)
+        }
       })
 
     return () => {
@@ -238,8 +280,50 @@ function App() {
   }
 
   function selectMode(mode: AppMode) {
+    if (mode !== appMode && !leavePassageEdit()) return
     setAppMode(mode)
     setQuery('')
+  }
+
+  function leavePassageEdit() {
+    if (passageSaving) return false
+    if (passageEdit && passageEdit.draft !== passageEdit.block.text
+      && !window.confirm('Discard your unsaved manuscript edit?')) return false
+    setPassageEdit(null)
+    return true
+  }
+
+  function selectReworkChapter(id: string) {
+    if (id === selectedReworkChapterId || !leavePassageEdit()) return
+    localStorage.setItem(chapterKey(edition), id)
+    setReworkLoadedPath('')
+    setSelectedReworkChapterId(id)
+  }
+
+  async function savePassage() {
+    if (!passageEdit || !selectedReworkChapter || passageSaving || !reworkRevision) return
+    setPassageSaving(true)
+    setPassageStatus('')
+    setPassageError(false)
+    try {
+      const content = replaceManuscriptBlock(reworkText, passageEdit.block, passageEdit.draft)
+      const response = await fetch(`/api/chapter-source?path=${encodeURIComponent(selectedReworkChapter.sourcePath)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'If-Match': reworkRevision },
+        body: content,
+      })
+      if (response.status === 409) throw new Error('The source changed on disk. Your edit has not been saved. Cancel and reload the manuscript before editing again.')
+      if (!response.ok) throw new Error('Could not save the source file. Your edit is still here; try again.')
+      setReworkText(content)
+      setReworkRevision(response.headers.get('ETag') ?? '')
+      setPassageEdit(null)
+      setPassageStatus(`Saved ${selectedReworkChapter.sourcePath}`)
+    } catch (error) {
+      setPassageError(true)
+      setPassageStatus(error instanceof Error ? error.message : 'Could not save the source file.')
+    } finally {
+      setPassageSaving(false)
+    }
   }
 
   function createChangeRequest() {
@@ -372,7 +456,16 @@ function App() {
           </button>
         </div>
 
-        <div className="search-box">
+        {appMode === 'rework' && (
+          <label className="edition-picker">
+            Edition
+            <select value={edition} disabled={passageSaving} onChange={(event) => loadReworkData(event.target.value as Edition)}>
+              {Object.entries(editions).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+          </label>
+        )}
+
+        {(project.chapters.length > 0 || appMode === 'rework') && <div className="search-box">
           <Search size={16} />
           <input
             aria-label="Search chapters"
@@ -380,9 +473,9 @@ function App() {
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
-        </div>
+        </div>}
 
-        {appMode === 'workshop' && (
+        {appMode === 'workshop' && (project.chapters.length > 0 || project.worldBible.length > 0) && (
           <button
             type="button"
             className={worldBibleMode ? 'world-bible-node active' : 'world-bible-node'}
@@ -411,24 +504,18 @@ function App() {
                 <strong>{chapter.title}</strong>
                 <small>{chapter.summary}</small>
               </button>
-            )) : visibleReworkChapters.map((chapter, index) => (
+            )) : visibleReworkChapters.map((chapter) => (
               <button
                 type="button"
                 key={chapter.id}
                 className={chapter.id === selectedReworkChapter?.id ? 'chapter-node rework-node active' : 'chapter-node rework-node'}
-                onClick={() => setSelectedReworkChapterId(chapter.id)}
+                onClick={() => selectReworkChapter(chapter.id)}
               >
-                <span>{String(index + 1).padStart(2, '0')}</span>
+                <span>{String(reworkProject.chapters.indexOf(chapter) + 1).padStart(2, '0')}</span>
                 <strong>{chapter.title}</strong>
                 <small>{chapter.sourcePath}</small>
               </button>
             ))}
-          {appMode === 'workshop' && !project.chapters.length && (
-            <div className="empty-panel">
-              <BookOpen size={22} />
-              <p>Add a chapter to start building the skeleton.</p>
-            </div>
-          )}
           {appMode === 'rework' && !reworkProject.chapters.length && (
             <div className="empty-panel">
               <BookOpen size={22} />
@@ -448,7 +535,7 @@ function App() {
               </button>
             </>
           ) : (
-            <button type="button" className="icon-button" title="Reload revised manuscript" onClick={() => void loadReworkData()}>
+            <button type="button" className="icon-button" title="Reload revised manuscript" disabled={passageSaving} onClick={() => loadReworkData(edition)}>
               <RefreshCcw size={18} />
             </button>
           )}
@@ -459,11 +546,31 @@ function App() {
       <section className={appMode === 'rework' ? 'workspace reader-workspace' : 'workspace'}>
         {appMode === 'rework' ? (
           <ReworkReader
+            edition={edition}
             project={reworkProject}
             chapter={selectedReworkChapter}
-            text={reworkText}
-            onSelect={setSelectedReworkChapterId}
+            text={reworkLoadedPath === selectedReworkChapter?.sourcePath ? reworkText : ''}
+            onSelect={selectReworkChapter}
+            edit={passageEdit}
+            saving={passageSaving}
+            status={passageStatus}
+            error={passageError}
+            onEdit={(block) => {
+              if (reworkLoadedPath !== selectedReworkChapter?.sourcePath || !reworkRevision || !leavePassageEdit()) return
+              setPassageEdit({ block, draft: block.text })
+              setPassageStatus('')
+              setPassageError(false)
+            }}
+            onDraft={(draft) => setPassageEdit((edit) => edit ? { ...edit, draft } : null)}
+            onSave={() => void savePassage()}
+            onCancel={() => { if (!passageSaving) { setPassageEdit(null); setPassageStatus(''); setPassageError(false) } }}
           />
+        ) : !project.chapters.length && !worldBibleMode ? (
+          <ManuscriptImport initialTitle={project.title} onImported={async () => {
+            setQuery('')
+            loadReworkData('current')
+            await loadProjectData()
+          }} />
         ) : (
           <>
         <header className="workspace-header">
@@ -520,7 +627,7 @@ function App() {
               ) : (
                 <div className="empty-panel">
                   <BookOpen size={22} />
-                  <p>Analyzed chapters will appear after project JSON is generated from chat.</p>
+                  <p>No chapter selected.</p>
                 </div>
               )}
             </section>
@@ -668,17 +775,113 @@ function App() {
   )
 }
 
+type ManuscriptEditingProps = {
+  edit: { block: ManuscriptBlock; draft: string } | null
+  saving: boolean
+  onEdit: (block: ManuscriptBlock) => void
+  onDraft: (draft: string) => void
+  onSave: () => void
+  onCancel: () => void
+}
+
+function ManuscriptImport({ initialTitle, onImported }: { initialTitle: string; onImported: () => Promise<void> }) {
+  const picker = useRef<HTMLInputElement>(null)
+  const [title, setTitle] = useState(initialTitle)
+  const [preview, setPreview] = useState<{ text: string; chapters: string[] }>()
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [dragging, setDragging] = useState(false)
+
+  async function chooseFile(file?: File) {
+    if (!file || busy) return
+    setError('')
+    setBusy(true)
+    try {
+      if (file.size > maxManuscriptBytes) throw new Error('Manuscripts must be 10 MB or smaller.')
+      const text = readManuscript(file.name, new Uint8Array(await file.arrayBuffer()))
+      setPreview({ text, chapters: splitManuscript(text).map(part => part.title) })
+      setTitle(initialTitle || file.name.replace(/\.[^.]+$/, ''))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Unable to read this file.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function createProject() {
+    if (busy || !preview) return
+    setBusy(true)
+    setError('')
+    try {
+      const response = await fetch('/api/import?title=' + encodeURIComponent(title.trim()), {
+        method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: preview.text,
+      })
+      if (!response.ok) throw new Error(await response.text() || 'Import requires the local development server.')
+      await onImported()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Import failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section className="manuscript-import">
+      <header className="workspace-header"><h1>New manuscript</h1></header>
+      {preview ? (
+        <>
+          <label>Book title<input value={title} maxLength={200} disabled={busy} onChange={event => setTitle(event.target.value)} /></label>
+          <strong>{preview.chapters.length} {preview.chapters.length === 1 ? 'section' : 'sections'}</strong>
+          <ol>{preview.chapters.map((label, index) => <li key={index}>{label}</li>)}</ol>
+          <div className="button-row">
+            <button type="button" className="primary-button" disabled={!title.trim() || busy} onClick={() => void createProject()}>
+              <BookMarked size={17} />{busy ? 'Importing...' : 'Create project'}
+            </button>
+            <button type="button" className="icon-button" title="Cancel import" disabled={busy} onClick={() => { setPreview(undefined); setError('') }}><X size={17} /></button>
+          </div>
+        </>
+      ) : (
+        <>
+          <input hidden ref={picker} type="file" accept=".txt,.md,.markdown,.docx,.odt" aria-label="Manuscript file"
+            onChange={event => { void chooseFile(event.target.files?.[0]); event.target.value = '' }} />
+          <button type="button" className={'import-drop' + (dragging ? ' dragging' : '')} disabled={busy}
+            onClick={() => picker.current?.click()}
+            onDragOver={event => { event.preventDefault(); setDragging(true) }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={event => {
+              event.preventDefault()
+              setDragging(false)
+              if (event.dataTransfer.files.length !== 1) return setError('Choose one manuscript at a time.')
+              void chooseFile(event.dataTransfer.files[0])
+            }}>
+            <FileUp size={32} /><strong>Import manuscript</strong>
+            <span>DOCX, ODT, Markdown or text &middot; 10 MB max</span>
+          </button>
+        </>
+      )}
+      {error && <p role="alert">{error}</p>}
+    </section>
+  )
+}
+
 function ReworkReader({
+  edition,
   project,
   chapter,
   text,
   onSelect,
+  status,
+  error,
+  ...editing
 }: {
+  edition: Edition
   project: ReworkProject
   chapter: ReworkChapter | undefined
   text: string
   onSelect: (chapterId: string) => void
-}) {
+  status: string
+  error: boolean
+} & ManuscriptEditingProps) {
   const chapterIndex = chapter ? project.chapters.findIndex((item) => item.id === chapter.id) : -1
   const previousChapter = chapterIndex > 0 ? project.chapters[chapterIndex - 1] : undefined
   const nextChapter = chapterIndex > -1 && chapterIndex < project.chapters.length - 1
@@ -690,7 +893,7 @@ function ReworkReader({
     <>
       <header className="reader-header">
         <div>
-          <p>Reworked manuscript</p>
+          <p>{editions[edition]}</p>
           <h1>{project.title}</h1>
         </div>
         <div className="reader-meta">
@@ -701,7 +904,7 @@ function ReworkReader({
 
       {chapter ? (
         <article className="manuscript-reader">
-          <ManuscriptBlocks text={text} fallbackTitle={chapter.title} />
+          {text ? <ManuscriptBlocks text={text} fallbackTitle={chapter.title} {...editing} /> : <p>Loading chapter...</p>}
         </article>
       ) : (
         <div className="reader-empty">
@@ -709,6 +912,8 @@ function ReworkReader({
           <p>The revised manuscript will appear here chapter by chapter.</p>
         </div>
       )}
+
+      {status && <div className={error ? 'reader-save-status error' : 'reader-save-status'} role={error ? 'alert' : 'status'}>{status}</div>}
 
       <nav className="reader-navigation" aria-label="Revised chapter navigation">
         <button type="button" disabled={!previousChapter} onClick={() => previousChapter && onSelect(previousChapter.id)}>
@@ -724,25 +929,67 @@ function ReworkReader({
   )
 }
 
-function ManuscriptBlocks({ text, fallbackTitle }: { text: string; fallbackTitle: string }) {
-  const blocks = text
-    .replace(/\r\n/g, '\n')
-    .split(/\n\s*\n/)
-    .map((block) => block.trim())
-    .filter(Boolean)
+function ManuscriptBlocks({ text, fallbackTitle, edit, saving, onEdit, onDraft, onSave, onCancel }: {
+  text: string
+  fallbackTitle: string
+} & ManuscriptEditingProps) {
+  const blocks = manuscriptBlocks(text)
 
   if (!blocks.length) return <h2>{fallbackTitle}</h2>
 
   return (
     <>
-      {blocks.map((block, index) => {
+      {blocks.map((entry, index) => {
+        const block = entry.text
+        if (edit?.block.start === entry.start) return (
+          <PassageEditor key={`edit-${index}`} draft={edit.draft} saving={saving} onDraft={onDraft} onSave={onSave} onCancel={onCancel} />
+        )
         if (block === '---') return <hr key={`rule-${index}`} />
-        if (block.startsWith('# ')) return <h2 key={`heading-${index}`}>{block.slice(2)}</h2>
-        if (block.startsWith('## ')) return <h3 key={`subheading-${index}`}>{block.slice(3)}</h3>
-
-        return <p key={`paragraph-${index}`}>{block.replace(/\n/g, ' ')}</p>
+        const content = block.startsWith('# ')
+          ? <h2>{block.slice(2)}</h2>
+          : block.startsWith('## ')
+            ? <h3>{block.slice(3)}</h3>
+            : <p>{block.replace(/\r?\n/g, ' ')}</p>
+        return (
+          <div className="manuscript-block" key={`block-${index}`} onDoubleClick={() => onEdit(entry)}>
+            {content}
+            <button type="button" className="passage-edit-button icon-button compact" title="Edit passage" aria-label={`Edit passage ${index + 1}`} disabled={saving} onClick={() => onEdit(entry)}><PenLine size={15} /></button>
+          </div>
+        )
       })}
     </>
+  )
+}
+
+function PassageEditor({ draft, saving, onDraft, onSave, onCancel }: Omit<ManuscriptEditingProps, 'edit' | 'onEdit'> & { draft: string }) {
+  const textarea = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => {
+    const field = textarea.current
+    if (!field) return
+    field.style.height = 'auto'
+    field.style.height = `${field.scrollHeight + 4}px`
+  }, [draft])
+  useEffect(() => {
+    textarea.current?.focus()
+  }, [])
+  return (
+    <div className="passage-editor">
+      <textarea
+        ref={textarea}
+        aria-label="Edit manuscript passage"
+        value={draft}
+        disabled={saving}
+        onChange={(event) => onDraft(event.target.value)}
+        onKeyDown={(event) => {
+          if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); if (!saving) onSave() }
+          if (event.key === 'Escape' && !saving) { event.preventDefault(); onCancel() }
+        }}
+      />
+      <div className="passage-editor-actions">
+        <button type="button" className="primary-button" disabled={saving} onClick={onSave}><Save size={16} />{saving ? 'Saving...' : 'Save'}</button>
+        <button type="button" className="passage-cancel" disabled={saving} onClick={onCancel}><X size={16} />Cancel</button>
+      </div>
+    </div>
   )
 }
 
@@ -886,7 +1133,7 @@ function StatePanelView({
         {!state.worldRules.length && (
           <Empty
             icon={<Orbit size={22} />}
-            text="World rules appear when chapters mention the Veil, guardians, harmony, chaos, memory, or similar metaphysics."
+            text="No world rules found for this selection."
           />
         )}
       </div>
@@ -954,7 +1201,7 @@ function ChapterOverview({ chapter }: { chapter: Chapter }) {
       </div>
 
       <section className="overview-section">
-        <h3>Chunk State</h3>
+        <h3>Key events</h3>
         <ul>
           {chapterState.plotPoints.slice(0, 5).map((point) => (
             <li key={point}>{point}</li>
@@ -963,7 +1210,7 @@ function ChapterOverview({ chapter }: { chapter: Chapter }) {
       </section>
 
       <section className="overview-section">
-        <h3>Tracked In This Chunk</h3>
+        <h3>In this chapter</h3>
         <p>
           {Object.keys(chapterState.characters).length} character(s), {chapterState.lore.length} lore item(s),{' '}
           {chapterState.worldRules.length} world rule(s), {chapterState.relationships.length} relationship link(s), and{' '}
@@ -1066,7 +1313,12 @@ function useStoredProject() {
   })
 
   useEffect(() => {
-    localStorage.setItem(storageKey, JSON.stringify(project))
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(project))
+    } catch {
+      // A book can exceed browser storage. Its on-disk project still loads normally.
+      localStorage.removeItem(storageKey)
+    }
   }, [project])
 
   return [project, setProject] as const
@@ -1196,10 +1448,6 @@ function isWorldRuleDetail(detail: string) {
     'chaos',
     'guardian',
     'guardians',
-    'sylvanna',
-    'thalios',
-    'aeronir',
-    'ignathar',
     'manifestation',
     'corrupt',
     'severed',
@@ -1232,10 +1480,10 @@ function inferDerivedWorldRuleTitle(detail: string) {
 
 function inferDerivedWorldRuleCategory(detail: string): WorldRuleEntry['category'] {
   if (containsAny(detail, ['veil'])) return 'veil'
-  if (containsAny(detail, ['guardian', 'sylvanna', 'thalios', 'aeronir', 'ignathar'])) return 'guardians'
+  if (containsAny(detail, ['guardian'])) return 'guardians'
   if (containsAny(detail, ['chaos'])) return 'chaos'
   if (containsAny(detail, ['harmony', 'balance', 'lifeforce', 'life force'])) return 'harmony'
-  if (containsAny(detail, ['corrupt', 'malakar'])) return 'corruption'
+  if (containsAny(detail, ['corrupt'])) return 'corruption'
   if (containsAny(detail, ['forgotten', 'forget', 'remember', 'memory', 'myth'])) return 'memory'
   if (containsAny(detail, ['universe', 'existence', 'manifestation', 'domain'])) return 'cosmology'
 

@@ -143,6 +143,7 @@ const loreMarkers = [
 ]
 
 const worldRuleMarkers = [
+  'magic',
   'veil',
   'lifeforce',
   'life force',
@@ -151,10 +152,6 @@ const worldRuleMarkers = [
   'chaos',
   'guardian',
   'guardians',
-  'sylvanna',
-  'thalios',
-  'aeronir',
-  'ignathar',
   'manifestation',
   'corruption',
   'corrupted',
@@ -355,7 +352,7 @@ function splitSentences(text: string) {
   return text
     .replace(/\s+/g, ' ')
     .split(/(?<=[.!?])\s+/)
-    .map((sentence) => sentence.trim())
+    .map((sentence) => sentence.trim().slice(0, 800))
     .filter(Boolean)
 }
 
@@ -375,7 +372,7 @@ function summarize(sentences: string[], title: string) {
 }
 
 function findCharacterNames(text: string, title: string) {
-  const matches = text.match(/\b[A-Z][a-z]+(?:\s[A-Z][a-z]+)?\b/g) ?? []
+  const matches = text.match(/\b[A-Z][a-z]+(?:[ \t][A-Z][a-z]+)?\b/g) ?? []
   const blocked = new Set([
     'The',
     'A',
@@ -387,6 +384,9 @@ function findCharacterNames(text: string, title: string) {
     'This',
     'That',
     'Chapter',
+    'You', 'We', 'He', 'She', 'They', 'It', 'Us', 'Her', 'His', 'Their', 'There', 'Here',
+    'As', 'At', 'By', 'In', 'On', 'For', 'Of', 'If', 'With', 'To', 'So', 'From', 'After',
+    'How', 'Who', 'Why', 'Where', 'What', 'Do', 'Did', 'Can', 'Was', 'No', 'Yes', 'My',
     'Monday',
     'Tuesday',
     'Wednesday',
@@ -529,10 +529,10 @@ function inferWorldRuleCategory(sentence: string): WorldRuleEntry['category'] {
   const lowered = sentence.toLowerCase()
 
   if (containsAny(lowered, ['veil'])) return 'veil'
-  if (containsAny(lowered, ['guardian', 'sylvanna', 'thalios', 'aeronir', 'ignathar'])) return 'guardians'
+  if (containsAny(lowered, ['guardian'])) return 'guardians'
   if (containsAny(lowered, ['chaos'])) return 'chaos'
   if (containsAny(lowered, ['harmony', 'balance', 'lifeforce', 'life force'])) return 'harmony'
-  if (containsAny(lowered, ['corrupt', 'malakar'])) return 'corruption'
+  if (containsAny(lowered, ['corrupt'])) return 'corruption'
   if (containsAny(lowered, ['forgotten', 'forget', 'remember', 'memory', 'myth'])) return 'memory'
   if (containsAny(lowered, ['universe', 'existence', 'manifestation', 'domain'])) return 'cosmology'
 

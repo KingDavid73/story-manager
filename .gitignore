@@ -13,6 +13,16 @@ dist-ssr
 *.local
 story-data/
 public/story-data/
+.browser-*/
+*.odt
+*.docx
+*.pdf
+*.rtf
+*.txt
+*.markdown
+*.md
+!README.md
+!AGENTS.md
 
 # Editor directories and files
 .vscode/*
